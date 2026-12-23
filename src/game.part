@@ -1,0 +1,1072 @@
+</script>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const rr = (a, b) => a + Math.random() * (b - a);
+
+// ---------- renderer / scene ----------
+let renderer;
+try { renderer = new THREE.WebGLRenderer({ canvas: $('c'), antialias: true }); }
+catch (e) { $('fallback').style.display = 'flex'; throw e; }
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xfff1d6);
+const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 200);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0xffe0b0, 1.25));
+scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9); sun.position.set(6, 20, 8); scene.add(sun);
+const sun2 = new THREE.DirectionalLight(0xfff4e0, 0.5); sun2.position.set(-8, 12, -6); scene.add(sun2);
+
+const matCache = {};
+function M(color, opts) {
+  const key = color + JSON.stringify(opts || {});
+  if (!matCache[key]) matCache[key] = new THREE.MeshLambertMaterial(Object.assign({ color }, opts || {}));
+  return matCache[key];
+}
+const BASIC = {};
+function BM(color) { if (!BASIC[color]) BASIC[color] = new THREE.MeshBasicMaterial({ color }); return BASIC[color]; }
+
+// ---------- room root ----------
+let roomRoot = new THREE.Group(); scene.add(roomRoot);
+let colliders = [], occluders = [], stars = [], ladders = [], anim = [];
+const RX = 12, RZ = 10, RH = 18;
+
+function addMesh(geo, mat, x, y, z, parent, occl) {
+  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z);
+  (parent || roomRoot).add(m);
+  if (occl !== false) occluders.push(m);
+  return m;
+}
+// axis-aligned solid box. (x,z) center, yb = bottom, color
+function box(x, yb, z, w, h, d, color, o) {
+  o = o || {};
+  const m = addMesh(new THREE.BoxGeometry(w, h, d), o.basic ? BM(color) : M(color), x, yb + h / 2, z, o.parent, o.occl);
+  if (o.solid !== false) colliders.push({ x0: x - w / 2, x1: x + w / 2, z0: z - d / 2, z1: z + d / 2, y0: yb, y1: yb + h, bounce: !!o.bounce, mesh: m, noSide: !!o.noSide });
+  if (o.bounce) m.userData.bouncy = true;
+  return m;
+}
+function cyl(x, yb, z, r, h, color, o) {
+  o = o || {};
+  const m = addMesh(new THREE.CylinderGeometry(r, o.r2 || r, h, o.seg || 18), M(color), x, yb + h / 2, z, o.parent, o.occl);
+  if (o.solid !== false) colliders.push({ x0: x - r * 0.92, x1: x + r * 0.92, z0: z - r * 0.92, z1: z + r * 0.92, y0: yb, y1: yb + h, bounce: !!o.bounce, mesh: m });
+  return m;
+}
+function deco(geo, mat, x, y, z, parent) { return addMesh(geo, mat, x, y, z, parent, false); }
+
+function starShape() {
+  const s = new THREE.Shape();
+  for (let i = 0; i < 10; i++) { const a = Math.PI / 2 + i * Math.PI / 5, r = i % 2 ? 0.2 : 0.46; const px = Math.cos(a) * r, py = Math.sin(a) * r; if (i) s.lineTo(px, py); else s.moveTo(px, py); }
+  s.closePath();
+  return new THREE.ExtrudeGeometry(s, { depth: 0.14, bevelEnabled: false });
+}
+const STAR_GEO = starShape();
+function star(x, y, z) {
+  const g = new THREE.Group(); g.position.set(x, y, z); roomRoot.add(g);
+  const m = new THREE.Mesh(STAR_GEO, new THREE.MeshBasicMaterial({ color: 0xffd21f })); m.position.z = -0.07; g.add(m);
+  const halo = new THREE.Mesh(new THREE.SphereGeometry(0.62, 10, 8), new THREE.MeshBasicMaterial({ color: 0xfff3a0, transparent: true, opacity: 0.28 })); g.add(halo);
+  stars.push({ g, taken: false, base: y, ph: Math.random() * 6 });
+}
+function crownShape() {
+  const s = new THREE.Shape();
+  s.moveTo(-0.7, 0); s.lineTo(0.7, 0); s.lineTo(0.8, 0.75); s.lineTo(0.42, 0.45); s.lineTo(0, 0.95); s.lineTo(-0.42, 0.45); s.lineTo(-0.8, 0.75); s.closePath();
+  return new THREE.ExtrudeGeometry(s, { depth: 0.18, bevelEnabled: false });
+}
+let crownObj = null;
+function crown(x, top, z) {
+  const g = new THREE.Group(); g.position.set(x, top, z); roomRoot.add(g);
+  cyl(0, 0, 0, 1.25, 0.18, 0xfff3bf, { parent: g, solid: false, occl: false });
+  const c = new THREE.Mesh(crownShape(), new THREE.MeshBasicMaterial({ color: 0xffc400 })); c.position.set(0, 1.0, -0.09); g.add(c);
+  for (const dx of [-0.55, 0, 0.55]) { const j = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 6), new THREE.MeshBasicMaterial({ color: dx ? 0xff4d6d : 0x3b82f6 })); j.position.set(dx, dx ? 1.72 : 1.9, 0.1); g.add(j); }
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(1.05, 0.08, 8, 28), new THREE.MeshBasicMaterial({ color: 0xffe066 })); ring.rotation.x = Math.PI / 2; ring.position.y = 0.22; g.add(ring);
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.3, 4, 18, 1, true), new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false })); beam.position.y = 2.2; g.add(beam);
+  crownObj = { g, x, z, top, c };
+}
+
+// ladder: vertical strip, front face normal (nx,nz). Player climbs when in front of it.
+function ladder(x, z, nx, nz, yTop, color) {
+  const g = new THREE.Group(); roomRoot.add(g);
+  const rail = M(color || 0xffd43b);
+  const side = 0.38, off = 0.28;
+  const tx = -nz, tz = nx; // tangent
+  for (const s of [-1, 1]) {
+    const r = new THREE.Mesh(new THREE.BoxGeometry(0.12, yTop + 0.4, 0.12), rail);
+    r.position.set(x + tx * side * s + nx * off, (yTop + 0.4) / 2, z + tz * side * s + nz * off); g.add(r);
+  }
+  for (let y = 0.35; y < yTop + 0.3; y += 0.45) {
+    const r = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.1, 0.1), rail);
+    r.position.set(x + nx * off, y, z + nz * off);
+    r.rotation.y = Math.atan2(nx, nz) + Math.PI / 2; g.add(r);
+  }
+  // glow arrows on the ladder to show it is climbable
+  for (let y = 1.2; y < yTop; y += 1.8) {
+    const a = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.34, 4), new THREE.MeshBasicMaterial({ color: 0xfff36b }));
+    a.position.set(x + nx * (off + 0.12), y, z + nz * (off + 0.12)); g.add(a);
+  }
+  ladders.push({ x, z, nx, nz, tx, tz, yTop, off });
+}
+
+// ---------- room shell ----------
+function windowPane(wall, u, y, w, h) {
+  // wall: 'n' (-z), 's' (+z), 'w' (-x), 'e' (+x)
+  const frame = BM(0xffffff), glass = BM(0x9fe3ff), sky = BM(0xbfeeff);
+  const put = (mat, inset, ww, hh, yy) => {
+    let m;
+    if (wall === 'n') m = deco(new THREE.PlaneGeometry(ww, hh), mat, u, yy, -RZ + inset);
+    if (wall === 's') { m = deco(new THREE.PlaneGeometry(ww, hh), mat, u, yy, RZ - inset); m.rotation.y = Math.PI; }
+    if (wall === 'w') { m = deco(new THREE.PlaneGeometry(ww, hh), mat, -RX + inset, yy, u); m.rotation.y = Math.PI / 2; }
+    if (wall === 'e') { m = deco(new THREE.PlaneGeometry(ww, hh), mat, RX - inset, yy, u); m.rotation.y = -Math.PI / 2; }
+    return m;
+  };
+  put(frame, 0.03, w + 0.4, h + 0.4, y);
+  put(glass, 0.05, w, h, y);
+  put(BM(0xffffff), 0.07, w, 0.12, y); put(frame, 0.07, 0.12, h, y);
+  // sun in window
+  const s = put(BM(0xfff08a), 0.06, 0.01, 0.01, y); s.visible = false;
+}
+function wallDeco(x, y, z, wall, color, w, h) {
+  let m = deco(new THREE.PlaneGeometry(w, h), BM(color), x, y, z);
+  if (wall === 's') m.rotation.y = Math.PI;
+  if (wall === 'w') m.rotation.y = Math.PI / 2;
+  if (wall === 'e') m.rotation.y = -Math.PI / 2;
+  return m;
+}
+function picture(wall, u, y, frameC, innerC) {
+  const o = 0.04;
+  const pos = (inset) => wall === 'n' ? [u, -RZ + inset] : wall === 's' ? [u, RZ - inset] : wall === 'w' ? [-RX + inset, u] : [RX - inset, u];
+  let p = pos(o); wallDeco(p[0], y, p[1], wall, frameC, 2.6, 2.0);
+  p = pos(o + 0.01); wallDeco(p[0], y, p[1], wall, innerC, 2.2, 1.6);
+}
+
+let floorMesh = null;
+function shell(wallC, floorC, ceilC, accentC) {
+  // floor
+  floorMesh = new THREE.Mesh(new THREE.BoxGeometry(RX * 2, 0.4, RZ * 2), M(floorC)); floorMesh.position.y = -0.2; roomRoot.add(floorMesh);
+  // checker tiles for cheerfulness
+  const tile = new THREE.Mesh(new THREE.PlaneGeometry(RX * 2, RZ * 2), M(floorC)); tile.rotation.x = -Math.PI / 2; tile.position.y = 0.005; roomRoot.add(tile);
+  // walls (basic = always bright), plus baseboards
+  const mk = (w, h, x, y, z, ry, col) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), BM(col)); m.position.set(x, y, z); m.rotation.y = ry; roomRoot.add(m); return m; };
+  mk(RX * 2, RH, 0, RH / 2, -RZ, 0, wallC);
+  mk(RX * 2, RH, 0, RH / 2, RZ, Math.PI, wallC);
+  mk(RZ * 2, RH, -RX, RH / 2, 0, Math.PI / 2, wallC);
+  mk(RZ * 2, RH, RX, RH / 2, 0, -Math.PI / 2, wallC);
+  const ceil = new THREE.Mesh(new THREE.PlaneGeometry(RX * 2, RZ * 2), BM(ceilC)); ceil.rotation.x = Math.PI / 2; ceil.position.y = RH; roomRoot.add(ceil);
+  // accent stripes near ceiling and baseboards
+  box(0, 0, -RZ + 0.08, RX * 2, 0.5, 0.16, accentC, { solid: false, basic: true, occl: false });
+  box(0, 0, RZ - 0.08, RX * 2, 0.5, 0.16, accentC, { solid: false, basic: true, occl: false });
+  box(-RX + 0.08, 0, 0, 0.16, 0.5, RZ * 2, accentC, { solid: false, basic: true, occl: false });
+  box(RX - 0.08, 0, 0, 0.16, 0.5, RZ * 2, accentC, { solid: false, basic: true, occl: false });
+  for (const yy of [RH - 0.6]) {
+    box(0, yy, -RZ + 0.06, RX * 2, 0.3, 0.12, accentC, { solid: false, basic: true, occl: false });
+    box(0, yy, RZ - 0.06, RX * 2, 0.3, 0.12, accentC, { solid: false, basic: true, occl: false });
+    box(-RX + 0.06, yy, 0, 0.12, 0.3, RZ * 2, accentC, { solid: false, basic: true, occl: false });
+    box(RX - 0.06, yy, 0, 0.12, 0.3, RZ * 2, accentC, { solid: false, basic: true, occl: false });
+  }
+  // ceiling beams
+  for (let x = -9; x <= 9; x += 6) box(x, RH - 0.35, 0, 0.4, 0.35, RZ * 2, 0xffffff, { solid: false, basic: true, occl: false });
+  // ceiling lights
+  for (const [x, z] of [[-6, -4], [6, -4], [-6, 4], [6, 4], [0, 0]]) {
+    const l = deco(new THREE.CylinderGeometry(0.9, 1.1, 0.25, 16), BM(0xfffbe0), x, RH - 0.5, z);
+    const glow = deco(new THREE.SphereGeometry(0.5, 10, 8), BM(0xfff6b0), x, RH - 0.75, z);
+  }
+}
+
+// bouncy pad helper: round cushion with a star
+function bouncyPad(x, yb, z, r, color, h) {
+  h = h || 0.55;
+  const m = cyl(x, yb, z, r, h, color, { bounce: true, seg: 20 });
+  const top = deco(new THREE.CylinderGeometry(r * 0.7, r * 0.7, 0.06, 18), BM(0xffffff), x, yb + h + 0.02, z);
+  const st = new THREE.Mesh(STAR_GEO, new THREE.MeshBasicMaterial({ color: 0xff9f1c })); st.scale.set(0.9, 0.9, 0.3); st.rotation.x = -Math.PI / 2; st.position.set(x, yb + h + 0.07, z); roomRoot.add(st);
+  m.userData.padTop = yb + h;
+  return m;
+}
+function bookshelf(x, z, w, d, h, face, bodyC, stepEvery) {
+  // tall bookshelf with books on the visible face
+  box(x, 0, z, w, h, d, bodyC);
+  const cols = [0xff6b6b, 0x4dabf7, 0xffd43b, 0x69db7c, 0xda77f2, 0xff922b];
+  const along = face === 'n' || face === 's';
+  const len = along ? w : d;
+  for (let y = 0.5; y < h - 0.4; y += 1.1) {
+    for (let u = -len / 2 + 0.35; u < len / 2 - 0.3; u += 0.42) {
+      const bh = rr(0.55, 0.85);
+      const c = cols[Math.floor(Math.random() * cols.length)];
+      if (face === 's') deco(new THREE.BoxGeometry(0.32, bh, 0.08), BM(c), x + u, y + bh / 2, z + d / 2 + 0.03);
+      if (face === 'n') deco(new THREE.BoxGeometry(0.32, bh, 0.08), BM(c), x + u, y + bh / 2, z - d / 2 - 0.03);
+      if (face === 'e') deco(new THREE.BoxGeometry(0.08, bh, 0.32), BM(c), x + w / 2 + 0.03, y + bh / 2, z + u);
+      if (face === 'w') deco(new THREE.BoxGeometry(0.08, bh, 0.32), BM(c), x - w / 2 - 0.03, y + bh / 2, z + u);
+    }
+  }
+}
+function lego(x, yb, z, w, d, h, color) {
+  box(x, yb, z, w, h, d, color);
+  const nx = Math.max(1, Math.round(w / 1.1)), nz = Math.max(1, Math.round(d / 1.1));
+  for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) {
+    const sx = x - w / 2 + (i + 0.5) * w / nx, sz = z - d / 2 + (j + 0.5) * d / nz;
+    deco(new THREE.CylinderGeometry(0.28, 0.28, 0.16, 12), M(color), sx, yb + h + 0.08, sz);
+  }
+}
+
+// ---------- rooms ----------
+const ROOMS = [];
+
+// 1. Living Room
+ROOMS.push({ th: 'ห้องนั่งเล่น', en: 'Living Room', build() {
+  shell(0xffe3b3, 0xf2c48a, 0xfff8ea, 0xff8a65);
+  windowPane('n', -7, 7, 3.6, 3.2); windowPane('n', 7, 7, 3.6, 3.2);
+  windowPane('e', 0, 7.5, 4, 3.2);
+  picture('w', -4, 6.5, 0xffffff, 0x74c0fc); picture('w', 3, 6.5, 0xffffff, 0xffc9c9);
+  // rug
+  const rug = deco(new THREE.CylinderGeometry(4.2, 4.2, 0.04, 28), M(0xff9eb5), 0, 0.02, 1); rug.scale.z = 0.75;
+  // sofas
+  const sofa = (x, z, w, d, c, back) => {
+    box(x, 0, z, w, 1.3, d, c);
+    if (back === 'n') box(x, 1.3, z - d / 2 + 0.35, w, 1.3, 0.7, c);
+    if (back === 's') box(x, 1.3, z + d / 2 - 0.35, w, 1.3, 0.7, c);
+    if (back === 'w') box(x - w / 2 + 0.35, 1.3, z, 0.7, 1.3, d, c);
+    box(x - w / 2 + 0.3, 0, z, 0.6, 1.8, d, c); box(x + w / 2 - 0.3, 0, z, 0.6, 1.8, d, c);
+  };
+  sofa(-3.5, -6.2, 7, 2.8, 0x4dabf7, 'n');
+  // cushions on sofa
+  box(-5, 1.3, -6.0, 1.3, 0.9, 0.35, 0xffe066, { solid: false, occl: false });
+  box(-2, 1.3, -6.0, 1.3, 0.9, 0.35, 0xff8787, { solid: false, occl: false });
+  sofa(8.8, 2, 2.8, 6, 0xff6b9d, 'e');
+  // coffee table
+  box(0, 0, 0.5, 4.2, 1.0, 2.6, 0xb5763a);
+  deco(new THREE.CylinderGeometry(0.35, 0.25, 0.5, 10), M(0x69db7c), 0.8, 1.25, 0.5);
+  // TV stand + TV
+  box(-9.6, 0, 4.5, 2.6, 2.0, 4.5, 0x8d6e63);
+  const tv = deco(new THREE.BoxGeometry(0.25, 2.6, 4.2), BM(0x2b2d42), -RX + 0.2, 4.3, 4.5);
+  deco(new THREE.PlaneGeometry(3.8, 2.2), BM(0x74e0ff), -RX + 0.34, 4.3, 4.5).rotation.y = Math.PI / 2;
+  // low stools to start
+  cyl(-1.5, 0, 4.5, 0.95, 0.8, 0xffa94d);
+  cyl(3.2, 0, 4.8, 0.95, 0.8, 0x63e6be);
+  bouncyPad(0.5, 0, 7.2, 1.3, 0xff6b6b);
+  bouncyPad(-6.5, 0, 0.5, 1.2, 0xda77f2);
+  // tall bookshelves on west wall with ladder
+  bookshelf(-10.6, -4.5, 2.6, 6.5, 9.0, 'e', 0xa0673b);
+  ladder(-8.9, -4.5, 1, 0, 9.0);
+  // wall shelves (floating)
+  box(-4.5, 4.0, -8.9, 4.0, 0.35, 2.0, 0xffd166);
+  box(3.5, 5.6, -8.9, 4.0, 0.35, 2.0, 0x06d6a0);
+  box(9.0, 7.0, -6.0, 2.4, 0.35, 3.6, 0xef476f);
+  box(10.8, 8.6, -1.5, 2.2, 0.35, 3.2, 0xffd166);
+  // stepping boxes near bookshelf
+  box(-6.0, 0, -7.8, 2.2, 1.6, 2.2, 0xffbe0b);
+  box(-7.6, 0, 1.8, 2.2, 2.6, 2.2, 0x3a86ff);
+  // chandelier
+  const ch = new THREE.Group(); ch.position.set(0, RH - 0.4, -1); roomRoot.add(ch);
+  deco(new THREE.CylinderGeometry(0.06, 0.06, 2.2, 6), BM(0xffd166), 0, -1.1, 0, ch);
+  deco(new THREE.TorusGeometry(1.4, 0.12, 8, 24), BM(0xffd166), 0, -2.3, 0, ch).rotation.x = Math.PI / 2;
+  for (let i = 0; i < 6; i++) { const a = i * Math.PI / 3; deco(new THREE.SphereGeometry(0.28, 8, 6), BM(0xfff3a0), Math.cos(a) * 1.4, -2.1, Math.sin(a) * 1.4, ch); }
+  // crown platform on top of bookshelf
+  crown(-10.6, 9.0, -4.5);
+  // stars
+  star(-1.5, 1.9, 4.5); star(0, 2.2, 0.5); star(-3.5, 2.6, -5.4); star(8.2, 2.6, 2);
+  star(-6, 2.8, -7.8); star(-4.5, 5.4, -8.6); star(3.5, 7.0, -8.6); star(9, 8.4, -6); star(-7.6, 3.8, 1.8); star(-10.6, 10.2, -6.5);
+}});
+
+// 2. Kids Bedroom
+ROOMS.push({ th: 'ห้องนอนเด็ก', en: 'Kids Bedroom', build() {
+  shell(0xcde8ff, 0xf7d9a8, 0xf4fbff, 0x74c0fc);
+  windowPane('n', 0, 8, 4.2, 3.4); windowPane('e', -5, 7.5, 3.6, 3.2);
+  picture('w', 0, 7, 0xffd6e0, 0xfff3bf); picture('s', -6, 6.5, 0xffffff, 0xb2f2bb);
+  // bunk bed (west side), ladder on its east face
+  const bx = -8.6, bz = -3.5;
+  for (const [dx, dz] of [[-1.6, -3.2], [1.6, -3.2], [-1.6, 3.2], [1.6, 3.2]]) box(bx + dx, 0, bz + dz, 0.35, 8.4, 0.35, 0x4c6ef5, { solid: false, occl: false });
+  box(bx, 2.2, bz, 3.6, 0.5, 6.8, 0x5c7cfa);            // lower bed frame
+  box(bx, 2.7, bz, 3.4, 0.45, 6.6, 0xfff9db, { solid: false, occl: false }); // mattress
+  box(bx, 5.8, bz, 3.6, 0.5, 6.8, 0x4c6ef5);            // upper bed frame
+  box(bx, 6.3, bz, 3.4, 0.45, 6.6, 0xffdeeb, { solid: false, occl: false });
+  bouncyPad(bx, 6.75, bz + 1.8, 1.1, 0xffa8c5, 0.35);    // pillow trampoline on upper bunk
+  box(bx - 1.7, 6.3, bz, 0.2, 1.0, 6.8, 0x4c6ef5, { solid: false, occl: false });
+  ladder(bx + 2.2, bz, 1, 0, 6.3, 0xffd43b);
+  // study desk
+  box(1.5, 0, -8.0, 5, 2.2, 2.4, 0xffb703);
+  box(1.5, 2.2, -8.9, 1.6, 1.2, 0.2, 0x3a3a3a, { solid: false, occl: false });
+  // chair
+  box(1.5, 0, -5.2, 1.8, 1.3, 1.8, 0xfb8500);
+  box(1.5, 1.3, -4.45, 1.8, 1.4, 0.3, 0xfb8500, { solid: false, occl: false });
+  // toy chest
+  box(6.5, 0, -7.8, 3.2, 1.7, 2.2, 0xe63946);
+  box(6.5, 1.7, -7.8, 3.3, 0.3, 2.3, 0xffd166, { solid: false, occl: false });
+  // wardrobe
+  box(10.3, 0, 2.0, 3.0, 7.2, 4.2, 0x9b5de5);
+  deco(new THREE.BoxGeometry(0.06, 6.4, 0.1), BM(0xffffff), 8.78, 3.6, 2.0);
+  deco(new THREE.SphereGeometry(0.16, 8, 6), BM(0xffd166), 8.75, 3.8, 1.5); deco(new THREE.SphereGeometry(0.16, 8, 6), BM(0xffd166), 8.75, 3.8, 2.5);
+  // cloud shelves floating
+  const cloud = (x, y, z, w) => { box(x, y, z, w, 0.4, 2.2, 0xffffff); for (const dx of [-w / 3, 0, w / 3]) deco(new THREE.SphereGeometry(0.55, 10, 8), M(0xffffff), x + dx, y + 0.5, z - 0.7); };
+  cloud(4.5, 3.6, -2.5, 3.4);
+  cloud(6.8, 5.2, 2.8, 3.2);
+  cloud(3.0, 7.2, 5.5, 3.2);
+  cloud(-2.0, 8.8, 3.0, 3.2);
+  cloud(-4.5, 7.6, -7.5, 3.0);
+  // bouncy mattress / pillows on floor
+  bouncyPad(-2.5, 0, 5.5, 1.5, 0x80ed99);
+  bouncyPad(3.5, 0, 1.5, 1.2, 0xffc6ff);
+  box(-2.0, 0, -2.0, 2.4, 0.9, 2.4, 0x48cae4);
+  // teddy on floor
+  deco(new THREE.SphereGeometry(0.6, 10, 8), M(0xc08552), 9.5, 0.6, 7.5);
+  deco(new THREE.SphereGeometry(0.42, 10, 8), M(0xc08552), 9.5, 1.5, 7.5);
+  crown(-8.6, 6.3, bz);
+    star(-2, 2.0, -2); star(1.5, 2.4, -5.2); star(1.5, 3.4, -8); star(6.5, 3.2, -7.8);
+  star(4.5, 5.2, -2.5); star(6.8, 6.8, 2.8); star(3, 8.8, 5.5); star(-2, 10.4, 3); star(bx, 4.4, bz + 2); star(10.3, 8.4, 2);
+}});
+
+// 3. Giant Kitchen
+ROOMS.push({ th: 'ห้องครัว', en: 'Giant Kitchen', build() {
+  shell(0xfff3c4, 0xf8f0e3, 0xffffff, 0xff6b6b);
+  // checker floor
+  for (let i = -6; i < 6; i++) for (let j = -5; j < 5; j++) if ((i + j) % 2 === 0) { const t = deco(new THREE.PlaneGeometry(2, 2), M(0x9bd4e4), i * 2 + 1, 0.01, j * 2 + 1); t.rotation.x = -Math.PI / 2; }
+  windowPane('n', -8, 8, 3.4, 3); windowPane('e', 6, 9, 3.4, 3);
+  picture('s', 6, 6.5, 0xffffff, 0xffd6a5);
+  // dining table + chairs
+  box(-4, 1.9, 2.5, 5.5, 0.3, 3.4, 0xd9a066);
+  for (const [dx, dz] of [[-2.3, -1.3], [2.3, -1.3], [-2.3, 1.3], [2.3, 1.3]]) box(-4 + dx, 0, 2.5 + dz, 0.3, 1.9, 0.3, 0xb07a45, { solid: false, occl: false });
+  const chair = (x, z, c) => { box(x, 0, z, 1.6, 1.25, 1.6, c); box(x, 1.25, z + (z > 2.5 ? 0.65 : -0.65), 1.6, 1.5, 0.3, c, { solid: false, occl: false }); };
+  chair(-7.6, 2.5, 0xff6b6b); chair(-0.4, 2.5, 0x4dabf7); chair(-4, 5.6, 0x69db7c); chair(-4, -0.6, 0xffd43b);
+  // kitchen island
+  box(3.5, 0, -1.0, 4.4, 2.6, 3.2, 0xf1f3f5);
+  box(3.5, 2.6, -1.0, 4.8, 0.25, 3.6, 0xff922b, { solid: false, occl: false });
+  // counters along north wall
+  box(-1.5, 0, -8.6, 7, 2.8, 2.6, 0x74c0fc);
+  box(-1.5, 2.8, -8.6, 7.2, 0.2, 2.8, 0xffffff, { solid: false, occl: false });
+  box(6.5, 0, -8.6, 4.0, 2.8, 2.6, 0x74c0fc);
+  // fridge (tall)
+  box(10.4, 0, -7.8, 3.0, 7.6, 3.0, 0xd0ebff);
+  deco(new THREE.BoxGeometry(0.1, 0.1, 3.02), BM(0x868e96), 10.4, 4.6, -7.8);
+  deco(new THREE.BoxGeometry(0.12, 1.4, 0.12), BM(0x495057), 9.0, 5.6, -6.6);
+  // hanging cabinets (floating)
+  box(-6.5, 4.8, -8.9, 3.4, 1.8, 1.8, 0xff8787);
+  box(2.5, 6.4, -8.9, 3.2, 1.6, 1.8, 0xffa94d);
+  box(6.6, 8.2, -8.2, 3.0, 1.4, 2.0, 0xffd43b);
+  // giant toaster / pots as stepping platforms
+  box(8.0, 0, 2.5, 2.8, 1.8, 2.2, 0xdee2e6);
+  deco(new THREE.BoxGeometry(1.8, 0.1, 0.4), BM(0x343a40), 8.0, 1.82, 2.1); deco(new THREE.BoxGeometry(1.8, 0.1, 0.4), BM(0x343a40), 8.0, 1.82, 2.9);
+  cyl(8.6, 0, 6.8, 1.4, 2.2, 0xe64980);   // giant pot
+  deco(new THREE.CylinderGeometry(1.5, 1.5, 0.18, 18), M(0xf783ac), 8.6, 2.28, 6.8);
+  cyl(-9.8, 0, 7.2, 1.3, 1.0, 0x20c997);  // stool
+  bouncyPad(1.0, 0, 7.0, 1.4, 0xffd43b);  // pancake cushion
+  bouncyPad(-9.5, 0, -2.0, 1.2, 0xff922b);
+  // shelf ladder up the fridge side? ladder on fridge front (south face)
+  ladder(10.4, -5.9, 0, 1, 7.6, 0xffffff);
+  box(4.8, 0, 5.4, 2.2, 3.4, 2.2, 0xb197fc); // stacked crate
+  box(-10, 0, -7.5, 3, 3.6, 3, 0x63e6be);
+  crown(10.4, 7.6, -7.8);
+  star(-9.8, 2.2, 7.2); star(-7.6, 2.4, 2.5); star(-4, 3.4, 2.5); star(3.5, 4.0, -1); star(8, 3.0, 2.5);
+  star(-1.5, 4.2, -8.4); star(-6.5, 7.8, -8.6); star(2.5, 9.2, -8.6); star(6.6, 10.8, -8); star(4.8, 4.6, 5.4);
+}});
+
+// 4. Toy Playroom
+ROOMS.push({ th: 'ห้องของเล่น', en: 'Toy Playroom', build() {
+  shell(0xd8f5c8, 0xffe8a3, 0xf6fff0, 0x845ef7);
+  for (let i = -6; i < 6; i++) for (let j = -5; j < 5; j++) { const cols = [0xffc9c9, 0xc5f6fa, 0xffec99, 0xd3f9d8]; if ((i * 7 + j * 3) % 3 === 0) { const t = deco(new THREE.PlaneGeometry(2, 2), M(cols[(i + j + 20) % 4]), i * 2 + 1, 0.01, j * 2 + 1); t.rotation.x = -Math.PI / 2; } }
+  windowPane('n', 6, 8, 3.6, 3.2); windowPane('w', -5, 8, 3.6, 3.2);
+  picture('e', -2, 7, 0xffffff, 0xffc9c9);
+  // LEGO stacked blocks
+  lego(-3.5, 0, 5.5, 2.6, 2.6, 0.9, 0xff6b6b);
+  lego(-0.5, 0, 7.2, 2.4, 2.4, 1.6, 0x4dabf7);
+  lego(3.0, 0, 6.0, 2.8, 2.8, 2.6, 0xffd43b);
+  lego(6.5, 0, 4.5, 2.6, 2.6, 3.6, 0x69db7c);
+  lego(8.8, 0, 1.0, 2.6, 2.6, 4.8, 0xff922b);
+  lego(6.6, 0, -2.5, 2.8, 2.8, 5.8, 0xda77f2);
+  lego(3.6, 0, -4.8, 2.6, 2.6, 6.8, 0x22b8cf);
+  lego(0.0, 0, -6.8, 3.0, 3.0, 7.8, 0xf06595);
+  lego(-3.8, 0, -7.4, 3.2, 3.2, 8.8, 0x4dabf7);
+  // toy train table
+  box(-8.5, 1.5, 5.5, 5.0, 0.3, 3.4, 0xc08552);
+  for (const [dx, dz] of [[-2.2, -1.4], [2.2, -1.4], [-2.2, 1.4], [2.2, 1.4]]) box(-8.5 + dx, 0, 5.5 + dz, 0.3, 1.5, 0.3, 0x8d6e63, { solid: false, occl: false });
+  // train on table
+  box(-9.6, 1.8, 5.2, 1.2, 0.9, 0.9, 0xe03131, { solid: false, occl: false });
+  box(-8.0, 1.8, 5.2, 1.1, 0.7, 0.8, 0x1c7ed6, { solid: false, occl: false });
+  // trampoline
+  cyl(-7.5, 0, -1.0, 2.0, 0.8, 0x212529, { bounce: true, seg: 24 });
+  deco(new THREE.CylinderGeometry(1.7, 1.7, 0.06, 24), BM(0x3b5bdb), -7.5, 0.83, -1.0);
+  // slide / ramp: steps leading up next to it
+  box(-9.8, 0, -6.0, 3.2, 1.2, 2.4, 0xffd43b);
+  box(-9.8, 0, -3.6, 3.2, 2.4, 2.2, 0xff922b);
+  const ramp = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.3, 6.0), M(0x20c997)); ramp.position.set(-5.0, 1.6, -6.0); ramp.rotation.x = -0.42; roomRoot.add(ramp); occluders.push(ramp);
+  // giant teddy
+  const tx = 10.2, tz = 6.8;
+  box(tx, 0, tz, 2.6, 2.4, 2.2, 0xc08552);
+  deco(new THREE.SphereGeometry(1.0, 12, 10), M(0xd9a066), tx, 3.2, tz);
+  deco(new THREE.SphereGeometry(0.38, 8, 6), M(0xd9a066), tx - 0.85, 4.0, tz); deco(new THREE.SphereGeometry(0.38, 8, 6), M(0xd9a066), tx + 0.85, 4.0, tz);
+  // block tower with ladder at back-left
+  box(-9.2, 0, 0.0 + 9.0 - 9.0, 0.01, 0.01, 0.01, 0xffffff, { solid: false, occl: false });
+  crown(-3.8, 8.8, -7.4);
+  // ladder to the crown tower from the south side? tower is against north wall; ladder on its south face
+  ladder(-3.8, -7.4 + 1.6 + 0.0, 0, 1, 8.8, 0xffffff);
+  star(-3.5, 2.0, 5.5); star(-0.5, 2.7, 7.2); star(3, 3.7, 6); star(6.5, 4.8, 4.5); star(8.8, 6.0, 1);
+  star(6.6, 7.0, -2.5); star(3.6, 8.0, -4.8); star(-8.5, 3.6, 5.5); star(-9.8, 3.6, -3.6); star(-7.5, 2.4, -1);
+}});
+
+// 5. Magic Library
+ROOMS.push({ th: 'ห้องสมุดเวทมนตร์', en: 'Magic Library', build() {
+  shell(0xe5dbff, 0xc9a27a, 0xf8f4ff, 0x9775fa);
+  windowPane('n', -3, 9, 3.4, 4.0); windowPane('e', 4, 8, 3.4, 3.4);
+  picture('s', -3, 7, 0xffd43b, 0x1c1c3c);
+  // giant bookcases along west and north
+  bookshelf(-10.7, 3.0, 2.4, 7.0, 6.0, 'e', 0x7f5539);
+  bookshelf(-10.7, -6.0, 2.4, 5.0, 10.0, 'e', 0x7f5539);
+  bookshelf(4.0, -8.9, 8.0, 2.0, 5.0, 's', 0x7f5539);
+  ladder(-9.1, -6.0, 1, 0, 10.0, 0xffd43b);
+  // reading tables
+  box(-3.5, 1.7, 1.0, 4.2, 0.3, 2.8, 0xa47148);
+  for (const [dx, dz] of [[-1.8, -1.1], [1.8, -1.1], [-1.8, 1.1], [1.8, 1.1]]) box(-3.5 + dx, 0, 1.0 + dz, 0.3, 1.7, 0.3, 0x7f5539, { solid: false, occl: false });
+  box(-1.0, 0, 5.8, 1.8, 1.2, 1.8, 0xb08968);
+  // spiral stepping stacks of books
+  const bookCols = [0xff6b6b, 0x4dabf7, 0xffd43b, 0x69db7c, 0xda77f2, 0xff922b];
+  const stack = (x, z, h, i) => {
+    box(x, 0, z, 2.3, h, 2.3, bookCols[i % bookCols.length]);
+    for (let y = 0.35; y < h - 0.2; y += 0.42) deco(new THREE.BoxGeometry(2.36, 0.08, 2.36), BM(0xfff8e7), x, y, z);
+  };
+  stack(1.5, 6.5, 0.9, 0); stack(4.6, 5.0, 1.9, 1); stack(7.2, 2.6, 2.9, 2); stack(8.8, -0.6, 3.9, 3);
+  stack(7.4, -3.8, 4.9, 4); stack(4.6, -5.8, 5.9, 5);
+  stack(-6.5, 6.8, 1.4, 2); stack(-6.0, -1.5, 2.6, 4);
+  // floating magic books
+  const floatBook = (x, y, z, c, ry) => {
+    const g = new THREE.Group(); g.position.set(x, y, z); g.rotation.y = ry || 0; roomRoot.add(g);
+    const b = new THREE.Mesh(new THREE.BoxGeometry(3.0, 0.35, 2.2), M(c)); g.add(b); occluders.push(b);
+    const p = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.2, 2.0), BM(0xfffbe8)); p.position.y = 0.22; g.add(p);
+    colliders.push({ x0: x - 1.5, x1: x + 1.5, z0: z - 1.1, z1: z + 1.1, y0: y - 0.2, y1: y + 0.32, mesh: b });
+    anim.push((t) => { g.position.y = y + Math.sin(t * 1.5 + x) * 0.18; });
+    const gl = new THREE.Mesh(new THREE.SphereGeometry(0.25, 8, 6), new THREE.MeshBasicMaterial({ color: 0xfff3a0 })); gl.position.y = 0.6; g.add(gl);
+  };
+  floatBook(-1.5, 3.6, -4.5, 0x845ef7);
+  floatBook(-5.0, 4.8, -6.5, 0x1098ad);
+  floatBook(-6.5, 6.8, -2.0, 0xe64980);
+  floatBook(-2.0, 7.6, 4.0, 0xf59f00);
+  floatBook(1.5, 8.4, 0.0, 0x2f9e44);
+  // glowing lamps
+  for (const [x, z] of [[-7.5, 2.5], [10, 7]]) {
+    cyl(x, 0, z, 0.15, 3.2, 0x5f3dc4, { solid: false, occl: false });
+    deco(new THREE.SphereGeometry(0.6, 10, 8), BM(0xfff3a0), x, 3.5, z);
+  }
+  bouncyPad(-3.0, 0, 7.8, 1.3, 0xb197fc);
+  bouncyPad(2.5, 0, -3.0, 1.2, 0xf783ac);
+  crown(-10.7, 10.0, -6.0);
+  star(1.5, 2.0, 6.5); star(4.6, 3.0, 5); star(7.2, 4.0, 2.6); star(8.8, 5.0, -0.6); star(-3.5, 3.2, 1);
+  star(-1.5, 5.0, -4.5); star(-5, 6.2, -6.5); star(-6.5, 8.2, -2); star(-2, 9.0, 4); star(-10.7, 7.2, 3);
+}});
+
+// ---------- lava ----------
+const lavaUni = { uTime: { value: 0 }, uHot: { value: 0 } };
+const lavaMat = new THREE.ShaderMaterial({
+  uniforms: lavaUni,
+  vertexShader: 'uniform float uTime; varying vec2 vP; varying float vH; void main(){ vP = position.xy; float h = sin(position.x*0.7 + uTime*2.0)*0.12 + cos(position.y*0.9 - uTime*1.6)*0.12; vH = h; vec3 p = position; p.z += h; gl_Position = projectionMatrix * modelViewMatrix * vec4(p,1.0); }',
+  fragmentShader: 'uniform float uTime; uniform float uHot; varying vec2 vP; varying float vH; void main(){ float a = sin(vP.x*0.9 + uTime*1.3) * cos(vP.y*1.1 - uTime*1.1); float b = sin((vP.x+vP.y)*1.7 - uTime*2.2); float n = a*0.6 + b*0.4; vec3 dark = vec3(0.85,0.12,0.02); vec3 mid = vec3(1.0,0.42,0.05); vec3 hot = vec3(1.0,0.9,0.35); vec3 c = mix(dark, mid, smoothstep(-0.8,0.3,n)); c = mix(c, hot, smoothstep(0.35,0.95,n)); c += vH*0.6; gl_FragColor = vec4(c, 1.0); }',
+});
+const lava = new THREE.Mesh(new THREE.PlaneGeometry(RX * 2 - 0.1, RZ * 2 - 0.1, 40, 34), lavaMat);
+lava.rotation.x = -Math.PI / 2; lava.position.y = -0.6; scene.add(lava);
+const lavaSide = new THREE.Mesh(new THREE.BoxGeometry(RX * 2 - 0.1, 1, RZ * 2 - 0.1), new THREE.MeshBasicMaterial({ color: 0xff5a00 }));
+scene.add(lavaSide);
+const lavaLight = new THREE.PointLight(0xff6a00, 0, 30); scene.add(lavaLight);
+
+// ---------- player ----------
+const player = { x: 0, y: 0, z: 5, vx: 0, vz: 0, vy: 0, heading: Math.PI, onGround: true, groundCol: null, coyote: 0, jumpBuf: 0, climbing: null, climbAuto: false, walkPhase: 0, speed: 0 };
+const PR = 0.42, PH = 2.2;
+const char = new THREE.Group(); scene.add(char);
+const skin = M(0xffd2a6), shirt = M(0xff7f11), shorts = M(0x2f7de1), hair = M(0x3b2414);
+addMesh(new THREE.BoxGeometry(0.8, 0.8, 0.5), shirt, 0, 1.15, 0, char, false);
+addMesh(new THREE.BoxGeometry(0.84, 0.22, 0.54), M(0xffffff), 0, 1.42, 0, char, false);
+addMesh(new THREE.SphereGeometry(0.46, 16, 12), skin, 0, 2.0, 0, char, false);
+addMesh(new THREE.SphereGeometry(0.48, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.55), hair, 0, 2.03, 0, char, false);
+// cap
+const capTop = addMesh(new THREE.SphereGeometry(0.5, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.5), M(0xe63946), 0, 2.08, 0, char, false);
+const brim = addMesh(new THREE.BoxGeometry(0.6, 0.06, 0.45), M(0xe63946), 0, 2.1, 0.55, char, false);
+for (const sx of [-0.17, 0.17]) {
+  addMesh(new THREE.SphereGeometry(0.1, 8, 6), M(0xffffff), sx, 2.0, 0.4, char, false).scale.z = 0.5;
+  addMesh(new THREE.SphereGeometry(0.06, 8, 6), M(0x1b1b1b), sx, 2.0, 0.45, char, false).scale.z = 0.5;
+}
+const smile = addMesh(new THREE.TorusGeometry(0.12, 0.025, 6, 10, Math.PI), M(0xc0392b), 0, 1.84, 0.43, char, false); smile.rotation.z = Math.PI;
+for (const sx of [-0.3, 0.3]) addMesh(new THREE.SphereGeometry(0.07, 6, 5), M(0xff9aa8), sx, 1.9, 0.36, char, false).scale.z = 0.4;
+const armL = new THREE.Group(), armR = new THREE.Group();
+armL.position.set(-0.5, 1.5, 0); armR.position.set(0.5, 1.5, 0); char.add(armL); char.add(armR);
+for (const a of [armL, armR]) { addMesh(new THREE.BoxGeometry(0.22, 0.62, 0.24), skin, 0, -0.3, 0, a, false); addMesh(new THREE.BoxGeometry(0.24, 0.26, 0.26), shirt, 0, -0.05, 0, a, false); }
+const legL = new THREE.Group(), legR = new THREE.Group();
+legL.position.set(-0.2, 0.76, 0); legR.position.set(0.2, 0.76, 0); char.add(legL); char.add(legR);
+for (const l of [legL, legR]) { addMesh(new THREE.BoxGeometry(0.28, 0.3, 0.32), shorts, 0, -0.12, 0, l, false); addMesh(new THREE.BoxGeometry(0.24, 0.42, 0.26), skin, 0, -0.46, 0, l, false); addMesh(new THREE.BoxGeometry(0.28, 0.12, 0.38), M(0xffffff), 0, -0.7, 0.05, l, false); }
+const shadowBlob = new THREE.Mesh(new THREE.CircleGeometry(0.55, 16), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.22, depthWrite: false }));
+shadowBlob.rotation.x = -Math.PI / 2; scene.add(shadowBlob);
+
+// ---------- audio ----------
+let actx = null, soundOn = true;
+function audio() { if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} } if (actx && actx.state === 'suspended') actx.resume(); }
+function tone(f, dur, type, vol, slide) {
+  if (!actx || !soundOn) return;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(f, actx.currentTime);
+  if (slide) o.frequency.exponentialRampToValueAtTime(slide, actx.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.2, actx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + dur);
+  o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + dur);
+}
+function noise(dur, vol, freq) {
+  if (!actx || !soundOn) return;
+  const n = Math.floor(actx.sampleRate * dur), buf = actx.createBuffer(1, n, actx.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+  const s = actx.createBufferSource(); s.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq || 1800;
+  const g = actx.createGain(); g.gain.value = vol || 0.3;
+  s.connect(f); f.connect(g); g.connect(actx.destination); s.start();
+}
+const sfx = {
+  jump: () => tone(320, 0.18, 'square', 0.08, 640),
+  boing: () => { tone(180, 0.35, 'sine', 0.25, 720); setTimeout(() => tone(500, 0.2, 'triangle', 0.12, 900), 80); },
+  star: () => { tone(880, 0.12, 'triangle', 0.18); setTimeout(() => tone(1320, 0.18, 'triangle', 0.18), 90); },
+  sizzle: () => { noise(0.7, 0.45, 2400); tone(120, 0.5, 'sawtooth', 0.12, 50); },
+  tick: () => tone(660, 0.1, 'sine', 0.15),
+  lavaGo: () => { tone(200, 0.6, 'sawtooth', 0.15, 90); noise(0.5, 0.25, 900); },
+  win: () => { [523, 659, 784, 1047, 1319].forEach((f, i) => setTimeout(() => tone(f, 0.3, 'triangle', 0.2), i * 120)); },
+  climb: () => tone(420, 0.06, 'triangle', 0.05),
+  click: () => tone(600, 0.08, 'square', 0.08),
+};
+$('soundBtn').addEventListener('pointerdown', (e) => { e.preventDefault(); audio(); soundOn = !soundOn; $('soundBtn').textContent = soundOn ? '🔊' : '🔇'; });
+
+// ---------- game state ----------
+const G = { state: 'play', phase: 'count', t: 0, lavaT: 0, lavaY: -0.6, round: 1, roomIdx: 0, starsGot: 0, order: [], orderPos: 0, score: 0 };
+const COUNTDOWN = 6, LAVA_TIME = 45, LAVA_TOP = 5.7;
+function shuffleOrder(avoid) {
+  const a = [0, 1, 2, 3, 4];
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  if (a[0] === avoid) { [a[0], a[1]] = [a[1], a[0]]; }
+  return a;
+}
+G.order = shuffleOrder(-1);
+
+function clearRoom() {
+  scene.remove(roomRoot);
+  roomRoot.traverse((o) => { if (o.geometry && o.geometry !== STAR_GEO) o.geometry.dispose(); });
+  roomRoot = new THREE.Group(); scene.add(roomRoot);
+  colliders = []; occluders = []; stars = []; ladders = []; anim = []; crownObj = null; fadeState.clear(); confParts.length = 0;
+}
+let spawn = { x: 0, z: 6 };
+function loadRoom(idx) {
+  clearRoom();
+  G.roomIdx = idx;
+  ROOMS[idx].build();
+  // spawn on open floor: choose a spot not inside a collider
+  const cands = [];
+  for (let x = -9; x <= 9; x += 1.5) for (let z = -7.5; z <= 7.5; z += 1.5) cands.push([x, z]);
+  spawn = { x: 0, z: 4 };
+  for (const [x, z] of cands) {
+    let ok = true;
+    for (const c of colliders) if (x > c.x0 - PR - 0.3 && x < c.x1 + PR + 0.3 && z > c.z0 - PR - 0.3 && z < c.z1 + PR + 0.3 && c.y1 > 0.05) { ok = false; break; }
+    if (!ok) continue;
+    // prefer a spot with open floor around it and room for the camera behind (toward +z)
+    let open = 0;
+    for (const [dx, dz] of [[2,0],[-2,0],[0,2],[0,-2],[0,3.5],[3,2],[-3,2]]) {
+      let free = true;
+      for (const c of colliders) if (x+dx > c.x0-0.5 && x+dx < c.x1+0.5 && z+dz > c.z0-0.5 && z+dz < c.z1+0.5 && c.y1 > 0.05) { free = false; break; }
+      if (free) open++;
+    }
+    const score = open * 2 - Math.hypot(x, z - 3.5) * 0.6 - Math.max(0, z - 2.5) * 3 - Math.max(0, Math.abs(x) - 6) * 1.5;
+    if (!spawn.score || score > spawn.score) spawn = { x, z, score };
+  }
+  $('roomTh').textContent = ROOMS[idx].th; $('roomEn').textContent = ROOMS[idx].en;
+  resetRound();
+}
+function resetRound() {
+  clearAllInput();
+  G.state = 'play'; G.phase = 'count'; G.t = 0; G.lavaT = 0; G.lavaY = -0.6; G.starsGot = 0;
+  for (const s of stars) { s.taken = false; s.g.visible = true; }
+  Object.assign(player, { x: spawn.x, y: 0, z: spawn.z, vx: 0, vz: 0, vy: 0, heading: Math.PI, onGround: true, groundCol: null, coyote: 0, jumpBuf: 0, climbing: null, climbAuto: false });
+  // face into the room
+  player.heading = Math.PI; // face into the room (-z); camera sits behind toward +z
+  cam.yaw = player.heading + Math.PI; cam.pitch = 0.42;
+  lava.visible = false; lavaSide.visible = false; lavaLight.intensity = 0;
+  $('end').classList.remove('show');
+  stopConfetti();
+  $('count').style.display = 'block'; $('countN').textContent = String(COUNTDOWN);
+  lastCountShown = COUNTDOWN;
+  updateHud();
+  snapCamera();
+}
+function nextRoom(different) {
+  const prev = G.roomIdx;
+  if (different === 'same') { resetRound(); return; }
+  G.orderPos++;
+  if (G.orderPos >= G.order.length) { G.order = shuffleOrder(prev); G.orderPos = 0; }
+  let idx = G.order[G.orderPos];
+  if (idx === prev) { G.orderPos = (G.orderPos + 1) % G.order.length; idx = G.order[G.orderPos]; }
+  G.round++;
+  loadRoom(idx);
+}
+
+// ---------- input (bulletproof) ----------
+const input = { f: false, b: false, l: false, r: false };
+const keys = {};
+const touchUsed = () => document.body.classList.add('touch');
+const holdButtons = [];
+function bindHold(el, on, off) {
+  const st = { el, ids: new Set(), on, off, active: false };
+  holdButtons.push(st);
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); audio();
+    st.ids.add(e.pointerId);
+    try { el.setPointerCapture(e.pointerId); } catch (x) {}
+    if (!st.active) { st.active = true; el.classList.add('pressed'); touchUsed(); on(); }
+  });
+  const end = (e) => releaseHoldPointer(st, e.pointerId);
+  el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end); el.addEventListener('lostpointercapture', end);
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+function releaseHold(st) {
+  st.ids.clear();
+  if (st.active) { st.active = false; st.el.classList.remove('pressed'); if (st.off) st.off(); }
+}
+function releaseHoldPointer(st, id) {
+  if (st.ids.delete(id) && st.ids.size === 0) releaseHold(st);
+}
+function clearAllInput() {
+  for (const st of holdButtons) releaseHold(st);
+  input.f = input.b = input.l = input.r = false;
+  for (const k in keys) keys[k] = false;
+}
+const releaseAnywhere = (e) => { for (const st of holdButtons) releaseHoldPointer(st, e.pointerId); };
+window.addEventListener('pointerup', releaseAnywhere, true);
+window.addEventListener('pointercancel', releaseAnywhere, true);
+const lastTouchEnd = (e) => { if (!e.touches || e.touches.length === 0) clearAllInput(); };
+window.addEventListener('touchend', lastTouchEnd, { capture: true, passive: true });
+window.addEventListener('touchcancel', lastTouchEnd, { capture: true, passive: true });
+window.addEventListener('blur', () => clearAllInput());
+document.addEventListener('visibilitychange', () => { if (document.hidden) clearAllInput(); });
+window.addEventListener('pagehide', () => clearAllInput());
+
+for (const id of ['btnUp', 'btnDown', 'btnLeft', 'btnRight']) { const el = $(id); const k = el.dataset.k; bindHold(el, () => { input[k] = true; }, () => { input[k] = false; }); }
+bindHold($('btnJump'), () => { requestJump(); });
+bindHold($('btnClimb'), () => { tryClimb(true); });
+
+const KEYMAP = { KeyW: 'f', ArrowUp: 'f', KeyS: 'b', ArrowDown: 'b', KeyA: 'l', ArrowLeft: 'l', KeyD: 'r', ArrowRight: 'r' };
+window.addEventListener('keydown', (e) => {
+  audio();
+  if (KEYMAP[e.code]) { keys[KEYMAP[e.code]] = true; e.preventDefault(); }
+  if (e.code === 'Space') { if (!e.repeat) requestJump(); e.preventDefault(); }
+  if (e.code === 'KeyE' && !e.repeat) tryClimb(true);
+});
+window.addEventListener('keyup', (e) => { if (KEYMAP[e.code]) keys[KEYMAP[e.code]] = false; });
+document.addEventListener('gesturestart', (e) => e.preventDefault());
+document.addEventListener('dblclick', (e) => e.preventDefault());
+
+function requestJump() {
+  if (G.state !== 'play') return;
+  if (player.climbing) { // jump off ladder
+    const L = player.climbing; player.climbing = null; player.climbAuto = false;
+    player.vy = 7; player.vx = L.nx * 3; player.vz = L.nz * 3; player.onGround = false; sfx.jump();
+    clearAllInput();
+    return;
+  }
+  player.jumpBuf = 0.16;
+}
+
+// camera drag on empty screen
+const cam = { yaw: 0, pitch: 0.42, dist: 9 };
+let drag = null;
+$('c').addEventListener('pointerdown', (e) => { drag = { id: e.pointerId, x: e.clientX, y: e.clientY }; });
+window.addEventListener('pointermove', (e) => {
+  if (!drag || drag.id !== e.pointerId) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+  cam.yaw -= dx * 0.006; cam.pitch = clamp(cam.pitch + dy * 0.005, 0.08, 1.2);
+});
+const endDrag = (e) => { if (drag && drag.id === e.pointerId) drag = null; };
+window.addEventListener('pointerup', endDrag); window.addEventListener('pointercancel', endDrag);
+
+// ---------- physics helpers ----------
+function supportHeight(x, z, maxTop, r) {
+  // highest collider top <= maxTop under the player's footprint; floor is 0
+  let best = 0, bc = null;
+  r = r === undefined ? PR * 0.8 : r;
+  for (const c of colliders) {
+    if (x + r > c.x0 && x - r < c.x1 && z + r > c.z0 && z - r < c.z1 && c.y1 <= maxTop && c.y1 > best) { best = c.y1; bc = c; }
+  }
+  return { h: best, c: bc };
+}
+function resolveHorizontal() {
+  for (let iter = 0; iter < 2; iter++) {
+    for (const c of colliders) {
+      if (c.noSide) continue;
+      // vertically overlapping?
+      if (player.y >= c.y1 - 0.06 || player.y + PH <= c.y0 + 0.01) continue;
+      // circle vs AABB
+      const cx = clamp(player.x, c.x0, c.x1), cz = clamp(player.z, c.z0, c.z1);
+      const dx = player.x - cx, dz = player.z - cz;
+      const d2 = dx * dx + dz * dz;
+      if (d2 >= PR * PR) continue;
+      if (d2 > 1e-8) {
+        const d = Math.sqrt(d2), push = PR - d;
+        player.x += dx / d * push; player.z += dz / d * push;
+      } else {
+        // center inside box: push out along smallest axis
+        const pl = player.x - c.x0 + PR, prr = c.x1 - player.x + PR, pn = player.z - c.z0 + PR, pf = c.z1 - player.z + PR;
+        const m = Math.min(pl, prr, pn, pf);
+        if (m === pl) player.x = c.x0 - PR; else if (m === prr) player.x = c.x1 + PR; else if (m === pn) player.z = c.z0 - PR; else player.z = c.z1 + PR;
+      }
+    }
+  }
+  player.x = clamp(player.x, -RX + PR, RX - PR);
+  player.z = clamp(player.z, -RZ + PR, RZ - PR);
+}
+function nearLadder() {
+  let best = null, bd = 1e9;
+  for (const L of ladders) {
+    const dx = player.x - L.x, dz = player.z - L.z;
+    const along = dx * L.nx + dz * L.nz;       // distance in front of ladder face
+    const side = dx * L.tx + dz * L.tz;
+    if (along < -0.3 || along > 1.9 || Math.abs(side) > 1.1) continue;
+    if (player.y > L.yTop + 0.2) continue;
+    const d = Math.abs(along) + Math.abs(side);
+    if (d < bd) { bd = d; best = L; }
+  }
+  return best;
+}
+function startClimb(L, auto) {
+  player.climbing = L; player.climbAuto = auto; player.vy = 0; player.onGround = false; player.groundCol = null;
+  player.x = L.x + L.nx * (L.off + 0.32); player.z = L.z + L.nz * (L.off + 0.32);
+  player.heading = Math.atan2(-L.nx, -L.nz);
+  clearAllInput();
+  sfx.climb();
+}
+function tryClimb(fromButton) {
+  if (G.state !== 'play') return;
+  if (player.climbing) { player.climbAuto = true; return; }
+  const L = nearLadder();
+  if (L) startClimb(L, true);
+}
+
+const GRAV = 24, JUMP_V = 11.2, BOUNCE_V = 16.5, SPEED = 6.2;
+let stepDist = 0;
+function updatePlayer(dt) {
+  const fwd = ((input.f || keys.f) ? 1 : 0) - ((input.b || keys.b) ? 1 : 0);
+  const side = ((input.r || keys.r) ? 1 : 0) - ((input.l || keys.l) ? 1 : 0);
+  const moving = fwd !== 0 || side !== 0;
+
+  if (player.climbing) {
+    const L = player.climbing;
+    let up = fwd;
+    if (player.climbAuto && fwd === 0) up = 1;
+    if (fwd !== 0) player.climbAuto = false;
+    if (side !== 0 && Math.abs(side) > 0 && fwd === 0 && !player.climbAuto) { /* stay */ }
+    player.y += up * 3.6 * dt;
+    stepDist += Math.abs(up) * dt;
+    if (stepDist > 0.45) { stepDist = 0; sfx.climb(); }
+    player.x = L.x + L.nx * (L.off + 0.32); player.z = L.z + L.nz * (L.off + 0.32);
+    player.heading = Math.atan2(-L.nx, -L.nz);
+    if (player.y >= L.yTop - 0.05) {
+      // step onto the top
+      player.y = L.yTop;
+      player.x = L.x - L.nx * 0.9; player.z = L.z - L.nz * 0.9;
+      // make sure we are on top: if not supported, nudge further in
+      if (supportHeight(player.x, player.z, L.yTop + 0.05).h < L.yTop - 0.05) { player.x = L.x - L.nx * 1.6; player.z = L.z - L.nz * 1.6; }
+      player.climbing = null; player.climbAuto = false; player.onGround = true; player.vy = 0;
+      clearAllInput();
+    } else if (player.y <= 0.0 && up < 0) {
+      player.y = 0; player.climbing = null; player.climbAuto = false; player.onGround = true;
+      player.x += L.nx * 0.6; player.z += L.nz * 0.6;
+    } else if (player.y < 0) player.y = 0;
+    player.speed = Math.abs(up);
+    return;
+  }
+
+  // camera-relative movement
+  let mx = 0, mz = 0;
+  if (moving) {
+    const fx = -Math.sin(cam.yaw), fz = -Math.cos(cam.yaw);
+    const rx = Math.cos(cam.yaw), rz = -Math.sin(cam.yaw);
+    mx = fx * fwd + rx * side; mz = fz * fwd + rz * side;
+    const len = Math.hypot(mx, mz) || 1; mx /= len; mz /= len;
+  }
+  const target = moving ? SPEED : 0;
+  const accel = player.onGround ? 18 : 10;
+  const cvx = player.vx, cvz = player.vz;
+  const dvx = mx * target - cvx, dvz = mz * target - cvz;
+  const dl = Math.hypot(dvx, dvz), maxd = accel * dt * (moving ? 1 : 2.2);
+  if (dl > 1e-6) { const k = Math.min(1, maxd / dl); player.vx += dvx * k; player.vz += dvz * k; }
+  if (!moving && Math.hypot(player.vx, player.vz) < 0.05) { player.vx = 0; player.vz = 0; }
+  player.speed = Math.hypot(player.vx, player.vz);
+  if (moving) { const want = Math.atan2(mx, mz); let d = want - player.heading; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; player.heading += d * Math.min(1, dt * 14); }
+
+  const px0 = player.x, pz0 = player.z;
+  player.x += player.vx * dt; player.z += player.vz * dt;
+  resolveHorizontal();
+
+  // auto-step up small ledges (<= 0.5)
+  if (player.onGround && moving) {
+    const moved = Math.hypot(player.x - px0, player.z - pz0);
+    if (moved < player.speed * dt * 0.5) {
+      const ax = player.x + mx * 0.5, az = player.z + mz * 0.5;
+      const s = supportHeight(ax, az, player.y + 0.5);
+      if (s.h > player.y + 0.05) {
+        const ox = player.x, oz = player.z;
+        player.x = ax; player.z = az; const oy = player.y; player.y = s.h;
+        resolveHorizontal();
+        if (supportHeight(player.x, player.z, s.h + 0.05).h < s.h - 0.05) { player.x = ox; player.z = oz; player.y = oy; }
+      }
+    }
+  }
+
+  // walking into a ladder starts climbing
+  if (moving && fwd > 0) {
+    const L = nearLadder();
+    if (L && player.y < L.yTop - 0.3) {
+      const faceDot = mx * -L.nx + mz * -L.nz; // moving toward the ladder face
+      if (faceDot > 0.3) { startClimb(L, true); return; }
+    }
+  }
+
+  // vertical
+  const prevY = player.y;
+  if (player.onGround) player.coyote = 0.15; else player.coyote -= dt;
+  player.jumpBuf -= dt;
+  if (player.jumpBuf > 0 && (player.onGround || player.coyote > 0)) {
+    player.vy = JUMP_V; player.onGround = false; player.groundCol = null; player.jumpBuf = 0; player.coyote = 0; sfx.jump();
+  }
+  if (!player.onGround || player.vy > 0) {
+    player.vy -= GRAV * dt;
+    player.y += player.vy * dt;
+  }
+  if (player.vy <= 0) {
+    const s = supportHeight(player.x, player.z, prevY + 0.08);
+    if (player.y <= s.h + 0.001) {
+      const wasAir = !player.onGround;
+      player.y = s.h; player.vy = 0; player.onGround = true; player.groundCol = s.c;
+      if (s.c && s.c.bounce && wasAir) {
+        player.vy = BOUNCE_V; player.onGround = false; player.groundCol = null; sfx.boing();
+        s.c.mesh.userData.squash = 1;
+      }
+    } else if (player.onGround) {
+      // walked off an edge
+      if (player.y - s.h > 0.08) { player.onGround = false; player.vy = 0; }
+      else player.y = s.h;
+    }
+  }
+  if (player.y + PH > RH - 0.2 && player.vy > 0) { player.vy = 0; }
+}
+
+// ---------- HUD / banners ----------
+let lastCountShown = -1, bannerTimer = null, toastTimer = null;
+function banner(th, en, ms, color) {
+  const b = $('banner'); b.innerHTML = th + (en ? '<span class="en">' + en + '</span>' : '');
+  b.style.color = color || '#e03131'; b.classList.add('show');
+  $('banner').style.display = ''; clearTimeout(bannerTimer); bannerTimer = setTimeout(() => b.classList.remove('show'), ms || 1800);
+}
+function toast(tx) { const t = $('toast'); t.textContent = tx; t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 900); }
+function updateHud() {
+  if (G.state !== 'play') return;
+  $('starsTx').textContent = '⭐ ' + G.starsGot + '/' + stars.length;
+  $('roundTx').textContent = 'รอบที่ ' + G.round;
+  if (G.phase === 'count') { const n = Math.max(1, Math.ceil(COUNTDOWN - G.t)); $('lavaTh').textContent = '⏳ เตรียมตัว ' + n; $('lavaEn').textContent = 'Get ready!'; }
+  else if (G.phase === 'lava') { const left = Math.max(0, Math.ceil(LAVA_TIME - G.lavaT)); $('lavaTh').textContent = '🔥 ลาวา ' + left + ' วิ'; $('lavaEn').textContent = 'Lava rising • ' + left + 's left'; }
+  else { $('lavaTh').textContent = '🔥 ลาวา'; $('lavaEn').textContent = 'Lava'; }
+}
+
+// ---------- win / lose ----------
+function showEnd(win, why) {
+  G.state = win ? 'win' : 'lose';
+  clearAllInput();
+  $('count').style.display = 'none';
+  $('endEmoji').textContent = win ? '👑🎉' : '🔥😅';
+  $('endTh').textContent = win ? (why === 'crown' ? 'ได้มงกุฎทองแล้ว! เก่งมาก!' : 'รอดจากลาวา! เก่งมาก!') : '🔥 โดนลาวาแล้ว! ลองใหม่นะ';
+  $('endEn').textContent = win ? (why === 'crown' ? 'You got the Golden Crown!' : 'You survived the lava!') : 'Touched Lava! Try again!';
+  $('endStats').textContent = '⭐ ดาวที่ได้ Stars: ' + G.starsGot + '/' + stars.length + '  •  ' + ROOMS[G.roomIdx].th;
+  $('endWinBtns').style.display = win ? 'flex' : 'none';
+  $('endLoseBtns').style.display = win ? 'none' : 'flex';
+  setTimeout(() => { $('end').classList.add('show'); }, win ? 700 : 500);
+  $('banner').classList.remove('show');
+  if (win) { sfx.win(); startConfetti(); banner('🎉 ชนะแล้ว! YOU WIN! 🎉', '', 1600, '#e67700'); }
+}
+$('btnNext').addEventListener('pointerdown', (e) => { e.preventDefault(); audio(); sfx.click(); nextRoom(); });
+$('btnRetry').addEventListener('pointerdown', (e) => { e.preventDefault(); audio(); sfx.click(); resetRound(); });
+$('btnNew').addEventListener('pointerdown', (e) => { e.preventDefault(); audio(); sfx.click(); nextRoom(); });
+
+// confetti
+const conf = $('confetti'); const cctx = conf.getContext('2d'); let confParts = [], confRun = false;
+function sizeConf() { conf.width = window.innerWidth; conf.height = window.innerHeight; }
+sizeConf();
+function startConfetti() {
+  confParts = [];
+  const cols = ['#ff6b6b', '#ffd43b', '#69db7c', '#4dabf7', '#da77f2', '#ff922b', '#ffffff'];
+  for (let i = 0; i < 160; i++) confParts.push({ x: Math.random() * conf.width, y: -20 - Math.random() * conf.height * 0.6, vx: rr(-60, 60), vy: rr(120, 320), r: rr(5, 11), c: cols[i % cols.length], a: Math.random() * 6, va: rr(-6, 6) });
+  confRun = true;
+}
+function stopConfetti() { confRun = false; confParts = []; cctx.clearRect(0, 0, conf.width, conf.height); }
+function drawConfetti(dt) {
+  if (!confRun) return;
+  cctx.clearRect(0, 0, conf.width, conf.height);
+  for (const p of confParts) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.a += p.va * dt;
+    if (p.y > conf.height + 20) { p.y = -20; p.x = Math.random() * conf.width; }
+    cctx.save(); cctx.translate(p.x, p.y); cctx.rotate(p.a); cctx.fillStyle = p.c; cctx.fillRect(-p.r / 2, -p.r / 3, p.r, p.r * 0.66); cctx.restore();
+  }
+}
+
+// ---------- camera ----------
+const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
+const fadeState = new Map();
+function desiredCam() {
+  const horiz = Math.cos(cam.pitch) * cam.dist, hgt = Math.sin(cam.pitch) * cam.dist;
+  let cx = player.x + Math.sin(cam.yaw) * horiz, cz = player.z + Math.cos(cam.yaw) * horiz, cy = player.y + 1.6 + hgt;
+  // keep camera inside the room
+  // pulled in by a wall: rise up so the camera looks down over the player's shoulder instead of into their back
+  const want = Math.hypot(cx - player.x, cz - player.z);
+  cx = clamp(cx, -RX + 0.5, RX - 0.5); cz = clamp(cz, -RZ + 0.5, RZ - 0.5);
+  const got = Math.hypot(cx - player.x, cz - player.z);
+  if (got < want - 0.05) cy += (want - got) * 0.45;
+  cy = clamp(cy, 0.6, RH - 0.5);
+  return new THREE.Vector3(cx, cy, cz);
+}
+function snapCamera() { camPos.copy(desiredCam()); camLook.set(player.x, player.y + 1.4, player.z); }
+const ray = new THREE.Raycaster();
+function updateCamera(dt) {
+  const want = desiredCam();
+  camPos.lerp(want, 1 - Math.exp(-dt * 7));
+  // if furniture blocks the view, pull camera closer
+  const target = new THREE.Vector3(player.x, player.y + 1.4, player.z);
+  const dir = camPos.clone().sub(target); const dist = dir.length(); dir.normalize();
+  ray.set(target, dir); ray.far = dist;
+  const hits = ray.intersectObjects(occluders, false);
+  let finalPos = camPos.clone();
+  const blocked = new Set();
+  if (hits.length) {
+    const hd = hits[0].distance;
+    if (hd < dist - 0.2) finalPos = target.clone().add(dir.clone().multiplyScalar(Math.max(1.6, hd - 0.3)));
+    for (const h of hits) blocked.add(h.object);
+  for (const m of occluders) {
+    if (blocked.has(m)) continue;
+    if (new THREE.Box3().setFromObject(m).containsPoint(finalPos)) blocked.add(m);
+  }
+  }
+  // also anything between finalPos and player after pull
+  camera.position.copy(finalPos);
+  camLook.lerp(target, 1 - Math.exp(-dt * 10));
+  camera.lookAt(camLook);
+  // fade occluders
+  for (const m of occluders) {
+    const wantFade = blocked.has(m);
+    let st = fadeState.get(m);
+    if (!st) { if (!wantFade) continue; m.material = m.material.clone(); m.material.transparent = true; st = { a: 1 }; fadeState.set(m, st); }
+    st.a = lerp(st.a, wantFade ? 0.28 : 1, 1 - Math.exp(-dt * 10));
+    m.material.opacity = st.a;
+    m.material.depthWrite = st.a > 0.95;
+  }
+}
+
+// ---------- main loop ----------
+let elapsed = 0;
+function updateRound(dt) {
+  if (G.state !== 'play') return;
+  if (G.phase === 'count') {
+    G.t += dt;
+    const n = Math.max(1, Math.ceil(COUNTDOWN - G.t));
+    if (n !== lastCountShown) { lastCountShown = n; $('countN').textContent = String(n); $('count').classList.remove('pop'); void $('count').offsetWidth; $('count').classList.add('pop'); sfx.tick(); }
+    if (G.t >= COUNTDOWN) {
+      G.phase = 'lava'; G.lavaT = 0; $('count').style.display = 'none';
+      lava.visible = true; lavaSide.visible = true; lavaLight.intensity = 2.5;
+      banner('🔥 พื้นเป็นลาวาแล้ว!', 'THE FLOOR IS LAVA!', 2200);
+      sfx.lavaGo();
+    }
+  } else if (G.phase === 'lava') {
+    G.lavaT += dt;
+    const p = clamp(G.lavaT / LAVA_TIME, 0, 1);
+    G.lavaY = 0.08 + (LAVA_TOP - 0.08) * p + Math.sin(elapsed * 2.5) * 0.06;
+    if (G.lavaT >= LAVA_TIME) { showEnd(true, 'survive'); return; }
+  }
+  lava.position.y = G.lavaY;
+  lavaSide.position.y = G.lavaY - 0.5; lavaSide.scale.y = 1;
+  lavaLight.position.set(player.x, G.lavaY + 1.5, player.z);
+  lavaUni.uTime.value = elapsed;
+
+  // lava touch: feet below lava surface (and not safely standing on something above it)
+  if (G.phase === 'lava' && player.y < G.lavaY - 0.12) {
+    sfx.sizzle();
+    banner('🔥 โดนลาวาแล้ว! ลองใหม่นะ', 'Touched Lava!', 1500);
+    showEnd(false);
+    return;
+  }
+  // stars
+  for (const s of stars) {
+    if (s.taken) continue;
+    s.g.rotation.y += dt * 2.5;
+    s.g.position.y = s.base + Math.sin(elapsed * 3 + s.ph) * 0.12;
+    const dx = player.x - s.g.position.x, dz = player.z - s.g.position.z, dy = (player.y + 1.0) - s.g.position.y;
+    if (dx * dx + dz * dz < 1.3 && Math.abs(dy) < 1.6) { s.taken = true; s.g.visible = false; G.starsGot++; sfx.star(); toast('⭐ +1'); }
+  }
+  // crown
+  if (crownObj) {
+    crownObj.c.rotation.y += dt * 1.2;
+    crownObj.g.position.y = crownObj.top + Math.sin(elapsed * 2) * 0.05;
+    const dx = player.x - crownObj.x, dz = player.z - crownObj.z;
+    if (player.y >= crownObj.top - 0.3 && dx * dx + dz * dz < 2.4 && !player.climbing) showEnd(true, 'crown');
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = Math.min(0.05, (now - last) / 1000); last = now;
+  elapsed += dt;
+  if (G.state === 'play') updatePlayer(dt);
+  else { player.vx = 0; player.vz = 0; }
+  updateRound(dt);
+  for (const f of anim) f(elapsed);
+
+  // character visuals
+  char.position.set(player.x, player.y, player.z);
+  char.rotation.y = player.heading;
+  if (player.climbing) {
+    player.walkPhase += dt * 8 * (player.speed > 0 ? 1 : 0);
+    const s = Math.sin(player.walkPhase);
+    armL.rotation.x = -2.6 + s * 0.4; armR.rotation.x = -2.6 - s * 0.4;
+    legL.rotation.x = s * 0.6; legR.rotation.x = -s * 0.6;
+  } else {
+    player.walkPhase += dt * player.speed * 2.2;
+    const s = Math.sin(player.walkPhase) * Math.min(1, player.speed / 3);
+    armL.rotation.x = s * 0.8; armR.rotation.x = -s * 0.8;
+    legL.rotation.x = -s * 0.8; legR.rotation.x = s * 0.8;
+    if (!player.onGround) { armL.rotation.x = -2.2; armR.rotation.x = -2.2; legL.rotation.x = 0.3; legR.rotation.x = -0.2; }
+  }
+  // shadow blob
+  const sup = supportHeight(player.x, player.z, player.y + 0.05);
+  shadowBlob.position.set(player.x, Math.max(sup.h, G.phase === 'lava' ? G.lavaY : 0) + 0.03, player.z);
+  shadowBlob.visible = !player.climbing;
+  // bouncy squash
+  for (const c of colliders) if (c.bounce && c.mesh.userData.squash) { const q = c.mesh.userData.squash; c.mesh.scale.y = 1 - q * 0.3; c.mesh.userData.squash = Math.max(0, q - dt * 3); if (!c.mesh.userData.squash) c.mesh.scale.y = 1; }
+
+  // climb button visibility
+  const nl = player.climbing ? player.climbing : nearLadder();
+  $('btnClimb').classList.toggle('show', !!nl && G.state === 'play');
+
+  updateCamera(dt);
+  updateHud();
+  drawConfetti(dt);
+  renderer.render(scene, camera);
+}
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight); sizeConf();
+  cam.dist = window.innerHeight > window.innerWidth ? 10.5 : 9;
+});
+cam.dist = window.innerHeight > window.innerWidth ? 10.5 : 9;
+
+loadRoom(G.order[0]);
+requestAnimationFrame(frame);
+
+// debug / test hooks
+window.__lava = {
+  G, player, input, keys,
+  get room() { return ROOMS[G.roomIdx].en; },
+  get roomIdx() { return G.roomIdx; },
+  get stars() { return stars; },
+  get ladders() { return ladders; },
+  get crown() { return crownObj; },
+  get colliders() { return colliders; },
+  cam,
+  next: () => nextRoom(), reset: () => resetRound(),
+  speed: () => Math.hypot(player.vx, player.vz),
+  teleport: (x, y, z) => { player.x = x; player.y = y; player.z = z; player.vy = 0; },
+};
+</script>
+</body>
+</html>
